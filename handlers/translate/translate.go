@@ -1,14 +1,19 @@
 package translate
 
 import (
+	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 
+	"go.laravel.com/date"
 	"go.laravel.com/middleware"
 	"go.laravel.com/validation"
 	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
 
+	"app/licensing"
+	"app/models"
 	"app/services"
 )
 
@@ -26,13 +31,17 @@ func (f *TranslateInput) Rules() validation.Rules {
 	)
 }
 
-// Throttle applies the per-user translation rate limit configured in TRANSLATION_RATE_LIMIT.
+// Throttle applies the per-user translation rate limit from TRANSLATION_RATE_LIMIT
+// (if explicitly overridden) or from the user's effective plan limits.
 type Throttle struct{}
 
 func (Throttle) Handle(r *web.Request, next web.Next) *web.Response {
-	limit := services.From(r).RateLimitPerMinute
+	svc := services.From(r)
+	limit := svc.RateLimitOverride
 	if limit <= 0 {
-		limit = 60
+		user := models.CurrentUser(r)
+		_, limits := svc.Licensing.LimitsFor(user, date.Now(r).UTC())
+		limit = limits.RateLimitPerMinute
 	}
 	return middleware.ThrottlePerMinute(limit).WithBucket("translate").Handle(r, next)
 }
@@ -43,12 +52,40 @@ func Store(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	result, err := services.From(r).Translation.Translate(r, form.Text, form.TargetLang, form.SourceLang)
+	svc := services.From(r)
+	user := models.CurrentUser(r)
+
+	var (
+		beforeMiss func(context.Context, int) error
+		afterMiss  func(context.Context, int) error
+	)
+	if user != nil {
+		beforeMiss = func(ctx context.Context, chars int) error {
+			_, err := svc.Licensing.CheckQuota(ctx, user, chars)
+			return err
+		}
+		afterMiss = func(ctx context.Context, chars int) error {
+			return svc.Licensing.RecordUsage(ctx, user, chars)
+		}
+	}
+
+	result, err := svc.Translation.TranslateWithQuota(r, form.Text, form.TargetLang, form.SourceLang, beforeMiss, afterMiss)
 	if err != nil {
+		if errors.Is(err, licensing.ErrQuotaExceeded) {
+			return web.JSON(map[string]any{
+				"success": false,
+				"error": map[string]any{
+					"code":    "quota_exceeded",
+					"message": "Daily translation quota exceeded. Upgrade to Pro to continue.",
+				},
+			}).WithStatus(http.StatusForbidden)
+		}
+
 		slog.WarnContext(r, "Translation request failed", "error", err)
 		return web.JSON(map[string]any{
 			"success": false,
 			"error": map[string]any{
+				"code":    "upstream_unavailable",
 				"message": "Translation service unavailable.",
 			},
 		}).WithStatus(http.StatusBadGateway)

@@ -9,6 +9,7 @@ storage/logs/
 
 # Compiled binaries
 app.exe
+backend-linux-amd64
 *.exe
 *.dll
 *.so
