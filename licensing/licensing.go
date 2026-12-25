@@ -243,11 +243,19 @@ func (s *Service) RedeemKey(ctx context.Context, user *models.User, rawCode stri
 			newExpiresAt = &exp
 		}
 
-		if err := model.Update(tx, &key, db.Values{
-			"redeemed_by_user_id": freshUser.ID,
-			"redeemed_at":         &now,
-		}); err != nil {
+		res, err := db.Exec(tx,
+			"UPDATE license_keys SET redeemed_by_user_id = ?, redeemed_at = ?, updated_at = ? WHERE id = ? AND redeemed_at IS NULL",
+			freshUser.ID, now, now, key.ID,
+		)
+		if err != nil {
 			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return ErrLicenseKeyUsed
 		}
 
 		if err := model.Update(tx, &freshUser, db.Values{

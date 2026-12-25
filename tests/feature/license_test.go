@@ -1,8 +1,14 @@
 package feature_test
 
 import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	"go.laravel.com/laraveltest"
 
 	"app/apitokens"
 	"app/database/factories"
@@ -89,4 +95,37 @@ func TestRedeemSecondLicenseKeyExtendsExpiration(t *testing.T) {
 	if diff < 29*24*time.Hour || diff > 31*24*time.Hour {
 		t.Fatalf("expected second key to extend expiry by ~30 days, got %v", diff)
 	}
+}
+
+func TestTrustedProxiesIsolatesLoginThrottleByClientIP(t *testing.T) {
+	client := tests.New(t, laraveltest.Env(map[string]string{
+		"TRUSTED_PROXIES": "127.0.0.1,::1",
+	}))
+
+	postLoginFrom := func(forwardedFor string) *http.Request {
+		body, err := json.Marshal(map[string]any{
+			"email":    "nobody@example.com",
+			"password": "wrong-password",
+		})
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:4000"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("X-Forwarded-For", forwardedFor)
+		return req
+	}
+
+	// Exhaust 10/min login throttle for client IP 203.0.113.10.
+	for i := 0; i < 10; i++ {
+		client.Do(postLoginFrom("203.0.113.10")).AssertStatus(http.StatusUnauthorized)
+	}
+
+	// 11th request from same client IP must be throttled with 429.
+	client.Do(postLoginFrom("203.0.113.10")).AssertStatus(http.StatusTooManyRequests)
+
+	// A different client IP must NOT be throttled by 203.0.113.10's bucket.
+	client.Do(postLoginFrom("203.0.113.11")).AssertStatus(http.StatusUnauthorized)
 }

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/config"
 	"go.laravel.com/db"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
@@ -19,11 +20,21 @@ import (
 )
 
 func Options() laravel.Options {
+	var trustedProxies []string
+
 	return laravel.Options{
+		Configure: func(_ *config.Config, env *config.Env) {
+			trustedProxies = parseTrustedProxies(env.String("TRUSTED_PROXIES", "127.0.0.1,::1"))
+		},
 		Routes: laravel.Routes{
 			API:       routes.API,
 			APIPrefix: "/api",
 			Health:    "/up",
+		},
+		Middleware: func(m *laravel.Middleware, _ *config.Config) {
+			if len(trustedProxies) > 0 {
+				m.Proxies = trustedProxies
+			}
 		},
 		Drivers:    []db.Driver{sqlite.Driver, postgres.Driver},
 		Migrations: migrations.All,
@@ -83,4 +94,20 @@ func errorMetaForStatus(status int) (string, string) {
 		}
 		return "server_error", "Internal server error."
 	}
+}
+
+func parseTrustedProxies(raw string) []string {
+	if strings.EqualFold(strings.TrimSpace(raw), "none") {
+		return nil
+	}
+
+	parts := strings.Split(raw, ",")
+	proxies := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			proxies = append(proxies, trimmed)
+		}
+	}
+
+	return proxies
 }
